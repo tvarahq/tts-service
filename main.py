@@ -1,10 +1,11 @@
+import asyncio
 import io
 import os
 import wave
 
 import numpy as np
 import torch
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -44,6 +45,7 @@ _model: Qwen3TTSModel = None
 _voice_prompt: VoiceClonePromptItem = None
 _sample_rate: int = None
 _ready: bool = False
+_inference_lock: asyncio.Lock = None
 
 
 @app.get("/health")
@@ -52,8 +54,10 @@ def health():
 
 
 @app.on_event("startup")
-def load_model():
-    global _model, _voice_prompt, _sample_rate
+async def load_model():
+    global _model, _voice_prompt, _sample_rate, _inference_lock, _ready
+
+    _inference_lock = asyncio.Lock()
 
     dtype = DTYPE_MAP.get(DTYPE_STR, torch.bfloat16)
 
@@ -117,26 +121,29 @@ def _to_wav_bytes(audio: np.ndarray, sample_rate: int) -> bytes:
 # Endpoint
 # ---------------------------------------------------------------------------
 @app.post("/synthesize")
-def synthesize(req: SynthesizeRequest):
-    wavs, sr = _model.generate_voice_clone(
-        text=req.text,
-        language=req.language,
-        voice_clone_prompt=_voice_prompt,
-        non_streaming_mode=False,
-        temperature=req.temperature,
-        top_p=req.top_p,
-        top_k=req.top_k,
-        max_new_tokens=req.max_new_tokens,
-        repetition_penalty=req.repetition_penalty,
-        subtalker_temperature=req.subtalker_temperature,
-        subtalker_top_p=req.subtalker_top_p,
-        subtalker_top_k=req.subtalker_top_k,
-        do_sample=True,
-    )
+async def synthesize(req: SynthesizeRequest):
+    if not _ready:
+        raise HTTPException(status_code=503, detail="Model not ready")
+    async with _inference_lock:
+        wavs, sr = _model.generate_voice_clone(
+            text=req.text,
+            language=req.language,
+            voice_clone_prompt=_voice_prompt,
+            non_streaming_mode=False,
+            temperature=req.temperature,
+            top_p=req.top_p,
+            top_k=req.top_k,
+            max_new_tokens=req.max_new_tokens,
+            repetition_penalty=req.repetition_penalty,
+            subtalker_temperature=req.subtalker_temperature,
+            subtalker_top_p=req.subtalker_top_p,
+            subtalker_top_k=req.subtalker_top_k,
+            do_sample=True,
+        )
 
-    audio = wavs[0]
-    wav_bytes = _to_wav_bytes(audio, sr)
-    duration = len(audio) / sr
+        audio = wavs[0]
+        wav_bytes = _to_wav_bytes(audio, sr)
+        duration = len(audio) / sr
 
     chunk_size = 65536
 
