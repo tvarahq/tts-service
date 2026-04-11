@@ -1,6 +1,7 @@
 import asyncio
 import io
 import os
+import re
 import wave
 
 import numpy as np
@@ -118,6 +119,30 @@ def _to_wav_bytes(audio: np.ndarray, sample_rate: int) -> bytes:
 
 
 # ---------------------------------------------------------------------------
+# Text chunking helper
+# ---------------------------------------------------------------------------
+_SENTENCE_RE = re.compile(r'(?<=[.!?])\s+')
+
+def _split_sentences(text: str, max_chars: int = 200) -> list[str]:
+    """Split text into sentence-level chunks, merging short ones."""
+    raw = _SENTENCE_RE.split(text.strip())
+    chunks: list[str] = []
+    current = ""
+    for sentence in raw:
+        sentence = sentence.strip()
+        if not sentence:
+            continue
+        if current and len(current) + 1 + len(sentence) > max_chars:
+            chunks.append(current)
+            current = sentence
+        else:
+            current = (current + " " + sentence).strip() if current else sentence
+    if current:
+        chunks.append(current)
+    return chunks or [text.strip()]
+
+
+# ---------------------------------------------------------------------------
 # Endpoint
 # ---------------------------------------------------------------------------
 @app.post("/synthesize")
@@ -159,4 +184,42 @@ async def synthesize(req: SynthesizeRequest):
             "X-Audio-Duration-Seconds": f"{duration:.3f}",
             "Content-Length": str(len(wav_bytes)),
         },
+    )
+
+
+@app.post("/synthesize_full")
+async def synthesize_full(req: SynthesizeRequest):
+    """Accept full text, chunk server-side, stream each chunk's raw PCM back
+    as it finishes so the client can start playing immediately."""
+    if not _ready:
+        raise HTTPException(status_code=503, detail="Model not ready")
+
+    chunks = _split_sentences(req.text)
+
+    async def generate():
+        async with _inference_lock:
+            for chunk in chunks:
+                wavs, sr = _model.generate_voice_clone(
+                    text=chunk,
+                    language=req.language,
+                    voice_clone_prompt=_voice_prompt,
+                    non_streaming_mode=False,
+                    temperature=req.temperature,
+                    top_p=req.top_p,
+                    top_k=req.top_k,
+                    max_new_tokens=req.max_new_tokens,
+                    repetition_penalty=req.repetition_penalty,
+                    subtalker_temperature=req.subtalker_temperature,
+                    subtalker_top_p=req.subtalker_top_p,
+                    subtalker_top_k=req.subtalker_top_k,
+                    do_sample=True,
+                )
+                audio = wavs[0]
+                pcm = (np.clip(audio, -1.0, 1.0) * 32767).astype(np.int16).tobytes()
+                yield pcm
+
+    return StreamingResponse(
+        generate(),
+        media_type="audio/pcm",
+        headers={"X-Sample-Rate": str(_sample_rate)},
     )
